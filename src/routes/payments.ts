@@ -16,6 +16,41 @@ function getUserId(req: any) {
   return req.user?.id || req.user?.sub;
 }
 
+// Check Stripe plan configuration
+router.get('/check-plan-config', requireJwt, async (req: any, res) => {
+  try {
+    if (!process.env.STRIPE_PLAN_ID) {
+      return res.status(400).json({
+        success: false,
+        message: 'STRIPE_PLAN_ID not configured'
+      });
+    }
+
+    const price = await stripe.prices.retrieve(process.env.STRIPE_PLAN_ID);
+    
+    res.json({
+      success: true,
+      plan: {
+        id: price.id,
+        unit_amount: price.unit_amount,
+        amount: price.unit_amount ? price.unit_amount / 100 : 3.00,
+        expected_amount: 3.00,
+        currency: price.currency,
+        recurring: price.recurring,
+        active: price.active,
+        is_correctly_configured: price.unit_amount === 300 // $3.00 = 300 cents
+      }
+    });
+  } catch (error: any) {
+    console.error('Plan check failed:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to retrieve plan configuration',
+      error: error.message
+    });
+  }
+});
+
 // Create Setup Intent for payment method collection
 router.post('/create-setup-intent', requireJwt, async (req: any, res) => {
   try {
@@ -63,6 +98,10 @@ router.post('/create-setup-intent', requireJwt, async (req: any, res) => {
     // Create setup intent
     const setupIntent = await stripe.setupIntents.create({
       customer: stripeCustomerId,
+      automatic_payment_methods: {
+        enabled: true,
+        allow_redirects: 'never'
+      }
     });
 
     res.json({
@@ -82,6 +121,13 @@ router.post('/create-subscription', requireJwt, async (req: any, res) => {
   try {
     const { intent, customer } = req.body;
     const userId = getUserId(req);
+
+    console.log('Create subscription request:', {
+      intent,
+      customer,
+      userId,
+      planId: process.env.STRIPE_PLAN_ID
+    });
 
     if (!intent || !customer) {
       return res.status(400).json({ 
@@ -113,63 +159,158 @@ router.post('/create-subscription', requireJwt, async (req: any, res) => {
       },
     });
 
-    // Check if user has used trial before
-    const [users] = await pool.query(
-      'SELECT trial_status FROM users WHERE id = ?',
-      [userId]
-    ) as any[];
-
-    const hasUsedTrial = users && users.length > 0 && users[0].trial_status !== null;
-
-    // Create subscription parameters
+    // Create subscription parameters (no trial period)
     const subscriptionParams: any = {
       customer: customer,
       items: [{ price: process.env.STRIPE_PLAN_ID }],
       payment_behavior: 'default_incomplete',
       payment_settings: { save_default_payment_method: 'on_subscription' },
       expand: ['latest_invoice.payment_intent'],
+      default_payment_method: paymentMethodId as string,
     };
-
-    // Add trial period if user hasn't used trial
-    if (!hasUsedTrial) {
-      subscriptionParams.trial_period_days = 1;
-    }
 
     // Create subscription
     const subscription = await stripe.subscriptions.create(subscriptionParams);
 
-    if (subscription.status === 'active' || subscription.status === 'trialing') {
-      // Get current timestamp as fallback
-      const now = new Date();
-      const oneMonthFromNow = new Date();
-      oneMonthFromNow.setMonth(oneMonthFromNow.getMonth() + 1);
-
-      // Safely get subscription dates with fallbacks
-      const startDate = (subscription as any).current_period_start 
-        ? new Date((subscription as any).current_period_start * 1000)
-        : now;
+    // Handle incomplete subscription - return client secret for frontend confirmation
+    if (subscription.status === 'incomplete') {
+      const invoice = subscription.latest_invoice as any;
+      console.log('Incomplete subscription - invoice:', {
+        invoice_id: invoice?.id,
+        payment_intent: invoice?.payment_intent?.id,
+        client_secret: invoice?.payment_intent?.client_secret,
+        amount_due: invoice?.amount_due,
+        currency: invoice?.currency
+      });
       
-      const endDate = (subscription as any).current_period_end 
-        ? new Date((subscription as any).current_period_end * 1000)
-        : oneMonthFromNow;
+      if (invoice && invoice.payment_intent) {
+        return res.json({
+          success: false,
+          requires_payment: true,
+          subscription_id: subscription.id,
+          client_secret: invoice.payment_intent.client_secret,
+          message: 'Payment confirmation required'
+        });
+      }
 
-      // Validate dates before converting to ISO string
-      const subscriptionStart = isNaN(startDate.getTime()) ? now : startDate;
-      const subscriptionEnd = isNaN(endDate.getTime()) ? oneMonthFromNow : endDate;
+      // If no payment intent, try to create one manually
+      if (invoice && !invoice.payment_intent) {
+        try {
+          console.log('Creating manual payment intent for amount:', invoice.amount_due);
+          
+          // Create a payment intent for the invoice amount
+          const paymentIntent = await stripe.paymentIntents.create({
+            amount: invoice.amount_due,
+            currency: invoice.currency,
+            customer: customer,
+            payment_method: paymentMethodId as string,
+            confirmation_method: 'manual',
+            confirm: false,
+            metadata: {
+              subscription_id: subscription.id,
+              invoice_id: invoice.id
+            }
+          });
+
+          console.log('Payment intent created:', {
+            id: paymentIntent.id,
+            client_secret: paymentIntent.client_secret,
+            status: paymentIntent.status
+          });
+
+          return res.json({
+            success: false,
+            requires_payment: true,
+            subscription_id: subscription.id,
+            client_secret: paymentIntent.client_secret,
+            message: 'Payment confirmation required'
+          });
+        } catch (error) {
+          console.error('Error creating payment intent:', error);
+          return res.status(500).json({
+            success: false,
+            message: 'Failed to create payment intent',
+            error: (error as any)?.message
+          });
+        }
+      }
+
+      console.log('Payment could not be completed - no payment intent found', subscription);
+      return res.status(400).json({
+        success: false,
+        message: 'Payment could not be completed - no payment intent found',
+        subscription_id: subscription.id
+      });
+    }
+
+    if (subscription.status === 'active') {
+      return await processActiveSubscription(subscription, customer, userId, res);
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: 'Subscription could not be activated',
+        status: subscription.status
+      });
+    }
+  } catch (error: any) {
+    console.log('Subscription creation failed:', error);
+    console.error('Subscription creation failed:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to create subscription',
+      error: error.message,
+    });
+  }
+});
+
+// Helper function to process active subscription
+async function processActiveSubscription(subscription: any, customer: string, userId: string, res: any) {
+  try {
+    // Get current timestamp as fallback
+    const now = new Date();
+    const oneMonthFromNow = new Date();
+    oneMonthFromNow.setMonth(oneMonthFromNow.getMonth() + 1);
+
+    // Safely get subscription dates with fallbacks
+    const startDate = (subscription as any).current_period_start 
+      ? new Date((subscription as any).current_period_start * 1000)
+      : now;
+    
+    const endDate = (subscription as any).current_period_end 
+      ? new Date((subscription as any).current_period_end * 1000)
+      : oneMonthFromNow;
+
+    // Validate dates before converting to ISO string
+    const subscriptionStart = isNaN(startDate.getTime()) ? now : startDate;
+    const subscriptionEnd = isNaN(endDate.getTime()) ? oneMonthFromNow : endDate;
+
+    // Get price information and calculate amount
+    const price = subscription.items.data[0].price;
+    const unitAmount = price.unit_amount || 0;
+    const planAmount = unitAmount > 0 ? unitAmount / 100 : 3.00; // Fallback to $3.00 if amount is 0
+    
+    // Debug logging
+    console.log('Stripe Plan Debug:', {
+      planId: process.env.STRIPE_PLAN_ID,
+      priceId: price.id,
+      unitAmount: unitAmount,
+      calculatedAmount: planAmount,
+      currency: price.currency
+    });
 
       // Store subscription data
       const subscriptionData = {
         subscription_id: subscription.id,
         customer: customer,
-        plan_id: subscription.items.data[0].price.id,
-        subscription_start: subscriptionStart.toISOString(),
-        subscription_end: subscriptionEnd.toISOString(),
-        plan_amount: (subscription.items.data[0].price.unit_amount || 0) / 100,
-        currency: subscription.items.data[0].price.currency,
-        interval: subscription.items.data[0].price.recurring?.interval || 'month',
-        payment_status: subscription.status === 'trialing' ? 'Trial' : 'Paid',
+      plan_id: price.id,
+      subscription_start: subscriptionStart.toISOString(),
+      subscription_end: subscriptionEnd.toISOString(),
+      plan_amount: planAmount,
+      currency: price.currency,
+      interval: price.recurring?.interval || 'month',
+      payment_status: 'Paid',
         type: 'stripe',
-        comments: subscription.status === 'trialing' ? 'Subscription in 1-day trial' : 'Subscription created',
+      comments: 'Subscription created',
       };
 
       // Update or create subscription record
@@ -200,52 +341,319 @@ router.post('/create-subscription', requireJwt, async (req: any, res) => {
         ]
       );
 
-      // Update user trial information
-      const trialStart = (subscription as any).trial_start ? 
-        new Date((subscription as any).trial_start * 1000) : 
-        new Date((subscription as any).current_period_start * 1000);
+    // Update user subscription status
+    await pool.execute(
+      'UPDATE users SET subscription_status = 1 WHERE id = ?',
+      [userId]
+    );
+
+    res.json({
+      success: true,
+      status: subscription.status,
+      message: 'Subscription created successfully',
+    });
+  } catch (error: any) {
+    console.error('Error processing active subscription:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to process subscription',
+      error: error.message,
+    });
+  }
+}
+
+// Confirm subscription payment after client-side confirmation
+router.post('/confirm-subscription', requireJwt, async (req: any, res) => {
+  try {
+    const { subscription_id } = req.body;
+    const userId = getUserId(req);
+    console.log('Confirm subscription request:', { subscription_id, userId });
+
+    if (!subscription_id) {
+      return res.status(400).json({
+        success: false,
+        message: 'Subscription ID is required'
+      });
+    }
+
+    // Retrieve the subscription to check its status
+    const subscription = await stripe.subscriptions.retrieve(subscription_id);
+    console.log('Subscription confirmation:', subscription);
+
+    if (subscription.status === 'active') {
+      // Get customer ID from subscription
+      const customer = subscription.customer as string;
       
-      const trialEnd = (subscription as any).trial_end ? 
-        new Date((subscription as any).trial_end * 1000) : 
-        new Date((subscription as any).current_period_end * 1000);
-
-      // Convert to MySQL datetime format (YYYY-MM-DD HH:MM:SS)
-      const trialStartFormatted = trialStart.toISOString().slice(0, 19).replace('T', ' ');
-      const trialEndFormatted = trialEnd.toISOString().slice(0, 19).replace('T', ' ');
-
-      await pool.execute(
-        'UPDATE users SET trial_start = ?, trial_end = ?, subscription_status = 1 WHERE id = ?',
-        [trialStartFormatted, trialEndFormatted, userId]
-      );
-
-      // Update trial status if trial is granted
-      if (!hasUsedTrial && subscription.status === 'trialing') {
-        await pool.execute(
-          'UPDATE users SET trial_status = ? WHERE id = ?',
-          ['active', userId]
-        );
-      }
-
-      res.json({
-        success: true,
+      // Process the active subscription
+      return await processActiveSubscription(subscription, customer, userId, res);
+    } else if (subscription.status === 'incomplete') {
+      // Subscription exists but payment not confirmed yet
+      return res.status(400).json({
+        success: false,
+        message: 'Payment not confirmed yet. Please confirm payment first.',
         status: subscription.status,
-        message: subscription.status === 'trialing' ? 
-          'Subscription started with 1-day trial' : 
-          'Subscription started without trial',
+        requires_payment_confirmation: true,
+        subscription_id: subscription.id
       });
     } else {
-      res.status(400).json({
+      return res.status(400).json({
         success: false,
-        message: 'Subscription could not be activated',
+        message: 'Subscription is not active',
+        status: subscription.status
+      });
+    }
+  } catch (error: any) {
+    console.log('Subscription confirmation failed:', error);
+    console.error('Subscription confirmation failed:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to confirm subscription',
+      error: error.message,
+    });
+  }
+});
+
+// Check user subscription status
+router.get('/subscription-status', requireJwt, async (req: any, res) => {
+  try {
+    const userId = getUserId(req);
+    
+    // Get user's subscription from database
+    const [subscriptions] = await pool.query(
+      'SELECT * FROM subscriptions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1',
+      [userId]
+    ) as any[];
+
+    if (!subscriptions || subscriptions.length === 0) {
+      return res.json({
+        success: true,
+        hasSubscription: false,
+        status: 'no_subscription',
+        message: 'No active subscription'
+      });
+    }
+
+    const subscription = subscriptions[0];
+    
+    // Check if subscription is active in Stripe
+    if (subscription.subscription_id && subscription.type === 'stripe') {
+      try {
+        const stripeSubscription = await stripe.subscriptions.retrieve(subscription.subscription_id);
+        
+        return res.json({
+          success: true,
+          hasSubscription: true,
+          status: stripeSubscription.status,
+          subscription: {
+            id: stripeSubscription.id,
+            status: stripeSubscription.status,
+            current_period_start: new Date((stripeSubscription as any).current_period_start * 1000),
+            current_period_end: new Date((stripeSubscription as any).current_period_end * 1000),
+            amount: subscription.plan_amount,
+            currency: subscription.currency,
+            interval: subscription.interval
+          },
+          message: stripeSubscription.status === 'active' ? 'Subscription is active' : 'Subscription is not active'
+        });
+      } catch (error) {
+        console.error('Error checking Stripe subscription:', error);
+      }
+    }
+
+    // Return database subscription info
+    return res.json({
+      success: true,
+      hasSubscription: subscription.payment_status === 'Success' || subscription.payment_status === 'Paid',
+      status: subscription.payment_status,
+      subscription: {
+        id: subscription.subscription_id,
+        status: subscription.payment_status,
+        amount: subscription.plan_amount,
+        currency: subscription.currency,
+        interval: subscription.interval,
+        start_date: subscription.subscription_start,
+        end_date: subscription.subscription_end
+      },
+      message: subscription.payment_status === 'Success' || subscription.payment_status === 'Paid' 
+        ? 'Subscription is active' 
+        : 'Subscription is not active'
+    });
+
+  } catch (error: any) {
+    console.error('Error checking subscription status:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to check subscription status',
+      error: error.message
+    });
+  }
+});
+
+// Get subscription details
+router.get('/subscription-details', requireJwt, async (req: any, res) => {
+  try {
+    const userId = getUserId(req);
+    
+    const [subscriptions] = await pool.query(
+      'SELECT * FROM subscriptions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1',
+      [userId]
+    ) as any[];
+
+    if (!subscriptions || subscriptions.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'No subscription found'
+      });
+    }
+
+    const subscription = subscriptions[0];
+
+      res.json({
+      success: true,
+      subscription: {
+        id: subscription.subscription_id,
+        customer: subscription.customer,
+        plan_id: subscription.plan_id,
+        amount: subscription.plan_amount,
+        currency: subscription.currency,
+        interval: subscription.interval,
+        status: subscription.payment_status,
+        start_date: subscription.subscription_start,
+        end_date: subscription.subscription_end,
+        type: subscription.type,
+        comments: subscription.comments
+      }
+    });
+
+  } catch (error: any) {
+    console.error('Error getting subscription details:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to get subscription details',
+      error: error.message
+    });
+  }
+});
+
+// Process first payment directly
+router.post('/process-first-payment', requireJwt, async (req: any, res) => {
+  try {
+    const { amount, customer, setup_intent_id, description } = req.body;
+    const userId = getUserId(req);
+    
+    console.log('Processing first payment:', { amount, customer, userId, setup_intent_id });
+
+    // First, retrieve the setup intent to get the payment method
+    const setupIntent = await stripe.setupIntents.retrieve(setup_intent_id);
+    
+    if (setupIntent.status !== 'succeeded') {
+      return res.status(400).json({
+        success: false,
+        message: 'Setup intent not confirmed yet',
+        status: setupIntent.status
+      });
+    }
+
+    // Get the payment method from the setup intent
+    const paymentMethodId = setupIntent.payment_method as string;
+    
+    if (!paymentMethodId) {
+      return res.status(400).json({
+        success: false,
+        message: 'No payment method found in setup intent'
+      });
+    }
+
+    // Create and confirm a Payment Intent for the first payment
+    const paymentIntent = await stripe.paymentIntents.create({
+      amount: amount,
+      currency: 'usd',
+      customer: customer,
+      payment_method: paymentMethodId,
+      confirm: true,
+      description: description,
+      automatic_payment_methods: {
+        enabled: true,
+        allow_redirects: 'never'
+      },
+      metadata: {
+        user_id: userId,
+        type: 'first_payment'
+      }
+    });
+
+    if (paymentIntent.status === 'succeeded') {
+      return res.json({
+        success: true,
+        message: 'First payment processed successfully',
+        payment_intent_id: paymentIntent.id
+      });
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: 'Payment failed',
+        status: paymentIntent.status
+      });
+    }
+  } catch (error: any) {
+    console.error('First payment processing failed:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to process first payment',
+      error: error.message,
+    });
+  }
+});
+
+// Get payment confirmation details for incomplete subscription
+router.get('/subscription-payment/:subscription_id', requireJwt, async (req: any, res) => {
+  try {
+    const { subscription_id } = req.params;
+    const userId = getUserId(req);
+
+    // Retrieve the subscription
+    const subscription = await stripe.subscriptions.retrieve(subscription_id);
+    
+    if (subscription.status === 'incomplete') {
+      // Get the latest invoice
+      const invoice = await stripe.invoices.retrieve(subscription.latest_invoice as string);
+      
+      if ((invoice as any).payment_intent) {
+        return res.json({
+          success: true,
+          requires_payment: true,
+          subscription_id: subscription.id,
+          client_secret: (invoice as any).payment_intent.client_secret,
+          amount: invoice.amount_due,
+          currency: invoice.currency,
+          message: 'Payment confirmation required'
+        });
+      } else {
+        return res.status(400).json({
+          success: false,
+          message: 'No payment intent found for this subscription'
+        });
+      }
+    } else if (subscription.status === 'active') {
+      return res.json({
+        success: true,
+        message: 'Subscription is already active',
+        status: subscription.status
+      });
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: 'Subscription is not in a state that requires payment',
+        status: subscription.status
       });
     }
 
   } catch (error: any) {
-    console.error('Subscription creation failed:', error);
+    console.error('Error getting subscription payment details:', error);
     res.status(500).json({
       success: false,
-      message: 'Failed to create subscription',
-      error: error.message,
+      message: 'Failed to get payment details',
+      error: error.message
     });
   }
 });
@@ -461,7 +869,7 @@ router.post('/subscribe', requireJwt, async (req: any, res) => {
 
     // Update user subscription status
     await pool.execute(
-      'UPDATE users SET trial_start = NOW(), trial_end = DATE_ADD(NOW(), INTERVAL 1 MONTH), subscription_status = 1 WHERE id = ?',
+      'UPDATE users SET subscription_status = 1 WHERE id = ?',
       [userId]
     );
 
@@ -479,108 +887,6 @@ router.post('/subscribe', requireJwt, async (req: any, res) => {
   }
 });
 
-// Initiate trial
-router.post('/initiate-trial', requireJwt, async (req: any, res) => {
-  try {
-    const { email, card_number, exp_month, exp_year, cvc, first_name, last_name } = req.body;
-
-    if (!email || !card_number || !exp_month || !exp_year || !cvc) {
-      return res.status(400).json({ error: 'All fields are required' });
-    }
-
-    // Find user by email
-    const [users] = await pool.query(
-      'SELECT id FROM users WHERE email = ?',
-      [email]
-    ) as any[];
-
-    if (!users || users.length === 0) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    const userId = users[0].id;
-
-    // Create Stripe token
-    const token = await stripe.tokens.create({
-      card: {
-        number: card_number,
-        exp_month: parseInt(exp_month),
-        exp_year: parseInt(exp_year),
-        cvc: cvc,
-        name: `${first_name} ${last_name}`
-      }
-    } as any);
-
-    // Create customer
-    const customer = await stripe.customers.create({
-      email: email,
-      description: 'Kitab Cloud Plan',
-      source: token.id,
-    });
-
-    // Create charge
-    await stripe.charges.create({
-      amount: 200,
-      currency: 'usd',
-      customer: customer.id,
-      description: 'Subscription Plan',
-    });
-
-    // Update user with trial information
-    await pool.execute(
-      'UPDATE users SET stripe_customer_id = ?, trial_ends_at = DATE_ADD(NOW(), INTERVAL 14 DAY), trial_status = ? WHERE id = ?',
-      [customer.id, 'active', userId]
-    );
-
-    res.json({
-      message: 'Trial started. No payment yet.',
-      customer_id: customer.id
-    });
-
-  } catch (error: any) {
-    console.error('Trial initiation failed:', error);
-    res.status(500).json({
-      error: 'Stripe error: ' + error.message
-    });
-  }
-});
-
-// Cancel trial
-router.post('/cancel-trial', requireJwt, async (req: any, res) => {
-  try {
-    const { email } = req.body;
-
-    if (!email) {
-      return res.status(400).json({ error: 'Email is required' });
-    }
-
-    // Find user by email
-    const [users] = await pool.query(
-      'SELECT id FROM users WHERE email = ?',
-      [email]
-    ) as any[];
-
-    if (!users || users.length === 0) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    const userId = users[0].id;
-
-    // Update user trial status
-    await pool.execute(
-      'UPDATE users SET trial_status = ? WHERE id = ?',
-      ['cancelled', userId]
-    );
-
-    res.json({ message: 'Trial cancelled.' });
-
-  } catch (error: any) {
-    console.error('Trial cancellation failed:', error);
-    res.status(500).json({
-      error: 'Server error: ' + error.message
-    });
-  }
-});
 
 // ==================== CANCEL SUBSCRIPTION ====================
 router.post('/cancel-subscription', requireJwt, async (req: any, res) => {
@@ -624,7 +930,7 @@ router.post('/cancel-subscription', requireJwt, async (req: any, res) => {
         );
 
         // Update user subscription status
-        await pool.execute(
+    await pool.execute(
           'UPDATE users SET subscription_status = 0, updated_at = NOW() WHERE id = ?',
           [userId]
         );
